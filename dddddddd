@@ -1,0 +1,435 @@
+-- LocalScript (StarterPlayerScripts)
+
+----------------------------------------------------------------
+-- Services / Players
+----------------------------------------------------------------
+-- Services / Players
+----------------------------------------------------------------
+local Players = game:GetService("Players")
+local VIM = game:GetService("VirtualInputManager")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+local Player = Players.LocalPlayer
+local guiRoot = Player:WaitForChild("PlayerGui")
+
+----------------------------------------------------------------
+-- A) ขั้นนำทาง UI: Tab → MissionsButton → Lobby
+----------------------------------------------------------------
+
+-- กดปุ่ม Tab 1 ครั้ง
+local function pressTabOnce()
+    VIM:SendKeyEvent(true, Enum.KeyCode.Tab, false, game)
+    task.wait(0.05)
+    VIM:SendKeyEvent(false, Enum.KeyCode.Tab, false, game)
+    print("✅ กด Tab แล้ว 1 ครั้ง")
+end
+
+-- หา ScreenGui ต้นทาง (สำหรับเช็ค IgnoreGuiInset)
+local function getTopScreenGui(guiObj)
+    local cur = guiObj
+    while cur and not cur:IsA("ScreenGui") do
+        cur = cur.Parent
+    end
+    return cur
+end
+
+-- หาเป้าหมายที่เป็น GuiButton (รองรับลูกหลาน)
+local function findClickable(desc)
+    if not desc then return nil end
+    if desc:IsA("GuiButton") then return desc end
+    for _, d in ipairs(desc:GetDescendants()) do
+        if d:IsA("GuiButton") then
+            return d
+        end
+    end
+    return nil
+end
+
+-- ส่ง tap/คลิก 1 ครั้ง ตามอุปกรณ์
+local function tapOnce(x, y)
+    if UIS.TouchEnabled then
+        local ok = pcall(function()
+            VIM:SendTouchEvent(x, y, true, 0)   -- down
+            task.wait(0.02)
+            VIM:SendTouchEvent(x, y, false, 0)  -- up
+        end)
+        if not ok then
+            pcall(function()
+                VIM:SendTouchEvent(x, y, 0, 1, 0, 0)
+                task.wait(0.02)
+                VIM:SendTouchEvent(x, y, 1, 1, 0, 0)
+            end)
+        end
+    else
+        VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.02)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end
+end
+
+-- คลิก/แตะปุ่ม: พยายาม :Activate() ก่อน ถ้าไม่ได้ให้ส่งทัช/เมาส์ (ชดเชย inset และลองหลายจุด)
+local function clickGuiButton(btn)
+    if not btn or not btn.Visible then
+        warn("❌ ไม่พบปุ่มหรือปุ่มไม่แสดง")
+        return
+    end
+
+    -- 1) Activate ถ้าได้
+    local ok = pcall(function() btn:Activate() end)
+    if ok then
+        print("✅ Activate():", btn:GetFullName())
+        return
+    end
+
+    -- 2) คำนวณพิกัด + inset (ขึ้นกับ IgnoreGuiInset)
+    local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
+    local topGui = getTopScreenGui(btn)
+    local inset = Vector2.zero
+    if topGui and topGui.IgnoreGuiInset == false then
+        inset = GuiService:GetGuiInset()
+    end
+
+    local cx, cy = pos.X + size.X/2, pos.Y + size.Y/2
+    local points = {
+        Vector2.new(cx, cy),
+        Vector2.new(cx + size.X*0.15, cy),
+        Vector2.new(cx - size.X*0.15, cy),
+        Vector2.new(cx, cy + size.Y*0.15),
+        Vector2.new(cx, cy - size.Y*0.15),
+    }
+
+    for i, p in ipairs(points) do
+        local x, y = p.X + inset.X, p.Y + inset.Y
+        tapOnce(x, y)
+        print(string.format("🔹 tap #%d at (%.0f, %.0f) on %s", i, x, y, btn:GetFullName()))
+        task.wait(0.05)
+    end
+end
+
+-- MissionsButton
+local function getMissionsButton()
+    local ok, obj = pcall(function()
+        return guiRoot
+            .HUDGui.MenuFrame.Other.CenterFrame.TopFrame.MissionsButton
+    end)
+    if ok then return obj end
+    return nil
+end
+
+local function clickMissionsButton()
+    local obj = getMissionsButton()
+    if not obj then return warn("❌ หา MissionsButton ไม่เจอ") end
+    local target = findClickable(obj)
+    if not target then return warn("❌ ไม่มี GuiButton ใต้ MissionsButton") end
+    clickGuiButton(target)
+end
+
+-- Lobby
+local function getLobbyObject()
+    local ok, obj = pcall(function()
+        return guiRoot
+            .MissionsGui.ContainerFrame.TabFrames.World
+            .Selection.World.Content.WorldSelect.Lobby
+    end)
+    if ok then return obj end
+    return nil
+end
+
+local function clickLobby()
+    local obj = getLobbyObject()
+    if not obj then return warn("❌ หา Lobby ไม่เจอจากเส้นทางที่ให้มา") end
+    local target = findClickable(obj)
+    if not target then return warn("❌ ไม่พบ GuiButton ภายใต้ Lobby") end
+    clickGuiButton(target)
+end
+
+----------------------------------------------------------------
+-- B) สคริปต์ภารกิจ (ของคุณ) — ปรับให้ใช้ตัวแปร Players/Player เดิม
+----------------------------------------------------------------
+
+local SAFE_HEIGHT = 15
+local FALLBACK_HEIGHT = 50
+local WAIT_BETWEEN_RINGS = 1
+local WAIT_BETWEEN_EGGS = 3
+local WAIT_BETWEEN_MISSIONS = 3
+local MISSION_CHECK_INTERVAL = 1
+
+local RING_APPROACH_DISTANCE = 10
+local RING_WAIT_TIME = 0.5
+local WAIT_RING = 0.2
+
+local AutoFarm = true
+
+local function checkMissionStatus(missionIndex)
+    local success, result = pcall(function()
+        local scrollingFrame = Player.PlayerGui and Player.PlayerGui:FindFirstChild("MissionsGui") 
+            and Player.PlayerGui.MissionsGui:FindFirstChild("ContainerFrame")
+            and Player.PlayerGui.MissionsGui.ContainerFrame:FindFirstChild("TabFrames")
+            and Player.PlayerGui.MissionsGui.ContainerFrame.TabFrames:FindFirstChild("World")
+            and Player.PlayerGui.MissionsGui.ContainerFrame.TabFrames.World:FindFirstChild("Mission")
+            and Player.PlayerGui.MissionsGui.ContainerFrame.TabFrames.World.Mission:FindFirstChild("ScrollFrame")
+            and Player.PlayerGui.MissionsGui.ContainerFrame.TabFrames.World.Mission.ScrollFrame:FindFirstChild("ScrollingFrame")
+
+        if scrollingFrame and #scrollingFrame:GetChildren() >= missionIndex then
+            local missionItem = scrollingFrame:GetChildren()[missionIndex]
+            local progressLabel = missionItem:FindFirstChild("ProgressLabel")
+            if progressLabel then
+                local progressText = progressLabel.Text
+                return progressText == "Completed" or progressText:find("10/10")
+            end
+        end
+        return false
+    end)
+    return success and result
+end
+
+local function checkAllMissions()
+    local ringsMissionComplete = checkMissionStatus(3)
+    local eggsMissionComplete  = checkMissionStatus(4)
+
+    if ringsMissionComplete and eggsMissionComplete then
+        print("🎉 ภารกิจทั้งหมดเสร็จสมบูรณ์แล้ว! หยุดการทำงาน")
+        AutoFarm = false
+        return true
+    end
+    return false, ringsMissionComplete, eggsMissionComplete
+end
+
+local function preventFalling()
+    if Player.Character and Player.Character:FindFirstChild("HumanoidRootPart") then
+        local rootPart = Player.Character.HumanoidRootPart
+        if rootPart.Position.Y < SAFE_HEIGHT then
+            print("⚠️ ตรวจพบว่าตกแมพ! กำลังวาร์ปกลับ...")
+            rootPart.CFrame = CFrame.new(rootPart.Position.X, FALLBACK_HEIGHT, rootPart.Position.Z)
+            task.wait(0.5)
+        end
+    end
+end
+
+local function teleportToRings()
+    local success, result = pcall(function()
+        local root = workspace:FindFirstChild("Interactions")
+        local rr   = root and root:FindFirstChild("RidingRings")
+        local fly  = rr and rr:FindFirstChild("Flying")
+        if not fly then
+            warn("❌ ไม่พบ workspace.Interactions.RidingRings.Flying")
+            return false
+        end
+
+        local rings = fly:GetChildren()
+        if #rings == 0 then
+            warn("❌ ไม่มีวงแหวนใน Flying")
+            return false
+        end
+
+        table.sort(rings, function(a,b)
+            local na = tonumber(string.match(a.Name or "", "%d+")) or math.huge
+            local nb = tonumber(string.match(b.Name or "", "%d+")) or math.huge
+            return na < nb
+        end)
+
+        local char = Player.Character or Player.CharacterAdded:Wait()
+        local hrp  = char:WaitForChild("HumanoidRootPart")
+        char:WaitForChild("Humanoid")
+
+        for i, ring in ipairs(rings) do
+            if not AutoFarm then return false end
+
+            local allComplete, ringsComplete = checkAllMissions()
+            if allComplete then return false end
+            if ringsComplete then
+                print("✅ ภารกิจ Rings เสร็จแล้ว! หยุดเก็บ rings")
+                return true
+            end
+
+            local part = ring:IsA("BasePart") and ring
+                or (ring:IsA("Model") and (ring.PrimaryPart or ring:FindFirstChildWhichIsA("BasePart", true)))
+
+            if part then
+                preventFalling()
+
+                local ringPos = part.Position
+                local approachPos = ringPos + Vector3.new(RING_APPROACH_DISTANCE, 5, 0)
+
+                hrp.CFrame = CFrame.new(approachPos)
+                task.wait(0.3)
+
+                local steps = 10
+                for step = 1, steps do
+                    local progress = step / steps
+                    local currentPos = approachPos:lerp(ringPos + Vector3.new(0, 3, 0), progress)
+                    hrp.CFrame = CFrame.new(currentPos)
+                    task.wait(0.1)
+                end
+
+                hrp.CFrame = CFrame.new(ringPos)
+                task.wait(RING_WAIT_TIME)
+
+                print(("✅ ผ่านวงแหวน [%d/%d]: %s"):format(i, #rings, ring.Name))
+                task.wait(WAIT_RING)
+            end
+        end
+        return true
+    end)
+    return success and result
+end
+
+local function doRidingRingsMission()
+    print("🚀 เริ่มต้นภารกิจ Riding Rings")
+    local lastCheckTime = tick()
+    while AutoFarm do
+        local currentTime = tick()
+        if currentTime - lastCheckTime >= MISSION_CHECK_INTERVAL then
+            local allComplete, ringsComplete = checkAllMissions()
+            if allComplete then return true end
+            if ringsComplete then
+                print("✅ ภารกิจ Rings สำเร็จแล้ว!")
+                return true
+            end
+            lastCheckTime = currentTime
+        end
+        teleportToRings()
+        task.wait(1)
+    end
+    return false
+end
+
+local function teleportToEgg()
+    local success, result = pcall(function()
+        local nodesRoot = workspace:FindFirstChild("Interactions")
+        nodesRoot = nodesRoot and nodesRoot:FindFirstChild("Nodes")
+        local eggs = nodesRoot and nodesRoot:FindFirstChild("Eggs")
+        local active = eggs and eggs:FindFirstChild("ActiveNodes")
+        local activeNodes = active and active:GetChildren() or {}
+
+        for _, node in ipairs(activeNodes) do
+            local eggModel = node:FindFirstChild("EggModel")
+            if eggModel then
+                local harvestedValue = eggModel:FindFirstChild("Harvested")
+                if harvestedValue and harvestedValue:IsA("BoolValue") and harvestedValue.Value == true then
+                    print("⏭️ ข้ามไข่ที่ถูกเก็บแล้ว")
+                    continue
+                end
+
+                local eggPart = eggModel.PrimaryPart or eggModel:FindFirstChildWhichIsA("Part")
+                if not eggPart then
+                    print("❌ ไม่พบ PrimaryPart หรือ Part ใน EggModel")
+                    continue
+                end
+
+                preventFalling()
+                local character = Player.Character
+                if not character or not character:FindFirstChild("HumanoidRootPart") then
+                    print("⚠️ Player ถูกรีเซ็ต รอให้โหลดใหม่...")
+                    task.wait(3.5)
+                    return false
+                end
+
+                local rootPart = character.HumanoidRootPart
+                local targetPosition = eggPart.Position + Vector3.new(0, 5, 0)
+                print("🚀 กำลังวาร์ปไปที่ไข่...")
+                rootPart.CFrame = CFrame.new(targetPosition)
+                print("✅ วาร์ปไปที่ EggModel สำเร็จ:", targetPosition)
+
+                if harvestedValue and harvestedValue:IsA("BoolValue") then
+                    harvestedValue.Value = true
+                    print("✅ ตั้งค่า Harvested เป็น true")
+                end
+
+                task.wait(WAIT_BETWEEN_EGGS)
+                return true
+            end
+        end
+
+        print("❌ ไม่พบไข่ที่ยังไม่ได้เก็บในเกม")
+        return false
+    end)
+    return success and result
+end
+
+local function doEggsMission()
+    print("🚀 เริ่มต้นภารกิจ Eggs")
+    local lastCheckTime = tick()
+    while AutoFarm do
+        local currentTime = tick()
+        if currentTime - lastCheckTime >= MISSION_CHECK_INTERVAL then
+            local allComplete, _, eggsComplete = checkAllMissions()
+            if allComplete then return true end
+            if eggsComplete then
+                print("✅ ภารกิจ Eggs สำเร็จแล้ว! หยุดการทำงาน.")
+                return true
+            end
+            lastCheckTime = currentTime
+        end
+
+        local foundEgg = teleportToEgg()
+        if not foundEgg then
+            print("⚠️ ไม่พบไข่ใหม่ รอ 5 วินาที...")
+            task.wait(5)
+        end
+    end
+    return false
+end
+
+local function continuousStatusCheck()
+    task.spawn(function()
+        while AutoFarm do
+            local allComplete = checkAllMissions()
+            if allComplete then break end
+            task.wait(MISSION_CHECK_INTERVAL)
+        end
+    end)
+end
+
+local function startSequence()
+    print("🤖 เริ่มต้นทำงานอัตโนมัติ: Rings -> Eggs")
+    print("⏰ ระบบจะตรวจสอบสถานะภารกิจทุก ๆ " .. MISSION_CHECK_INTERVAL .. " วินาที")
+
+    continuousStatusCheck()
+
+    local allComplete, ringsComplete, eggsComplete = checkAllMissions()
+    if allComplete then
+        print("🎉 ภารกิจทั้งหมดเสร็จแล้ว! ไม่จำเป็นต้องทำอะไร")
+        return
+    end
+
+    if not ringsComplete then
+        print("📋 ภารกิจ Rings ยังไม่เสร็จ เริ่มทำ...")
+        local success = doRidingRingsMission()
+        if not success or not AutoFarm then return end
+
+        allComplete, ringsComplete, eggsComplete = checkAllMissions()
+        if allComplete then return end
+
+        if ringsComplete then
+            print("⏱️ ภารกิจ Rings เสร็จสมบูรณ์แล้ว! รอ " .. WAIT_BETWEEN_MISSIONS .. " วินาที...")
+            task.wait(WAIT_BETWEEN_MISSIONS)
+        end
+    else
+        print("✅ ภารกิจ Rings เสร็จแล้ว ข้ามไปภารกิจ Eggs")
+    end
+
+    if AutoFarm and not eggsComplete then
+        print("📋 ภารกิจ Eggs ยังไม่เสร็จ เริ่มทำ...")
+        doEggsMission()
+    elseif eggsComplete then
+        print("✅ ภารกิจ Eggs เสร็จแล้ว")
+        AutoFarm = false
+    end
+
+    print("🛑 การทำงานสิ้นสุดลง")
+end
+
+----------------------------------------------------------------
+-- C) ลำดับรวม: (A) นำทาง UI → (B) เริ่มภารกิจ
+----------------------------------------------------------------
+pressTabOnce()
+task.wait(1.5)
+clickMissionsButton()
+task.wait(1.5)
+clickLobby()
+
+
+-- เริ่มลูปภารกิจ
+startSequence()
